@@ -4,19 +4,22 @@ import android.content.SharedPreferences
 import android.util.Base64
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
+import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.source.KeiSource
+import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.aesCbc
 import keiyoushi.utils.aesDecrypt
 import keiyoushi.utils.asJsoup
+import keiyoushi.utils.attrOrNull
 import keiyoushi.utils.decodeHex
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
@@ -28,18 +31,26 @@ import keiyoushi.utils.tryParseDateTime
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Interceptor
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Response
+import okio.Buffer
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import org.jsoup.select.Elements
+import java.io.IOException
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
+import kotlin.time.Duration.Companion.milliseconds
 
 abstract class InitManga :
     KeiSource(),
@@ -63,6 +74,14 @@ abstract class InitManga :
 
     protected open val allGenresLabel = "Tümü"
 
+    protected open val altTitleLabel = "Alternatif Başlık"
+
+    protected open val siteZone: ZoneId = ZoneId.of("Europe/Istanbul")
+
+    protected fun OkHttpClient.Builder.addImageDecryptInterceptor(): OkHttpClient.Builder = addInterceptor(::decryptImage)
+
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = addImageDecryptInterceptor()
+
     override suspend fun getPopularManga(page: Int): MangasPage = getMangaList(baseUrl.toHttpUrl().newBuilder().addPathSegment(popularUrlSlug), page)
 
     override suspend fun getLatestUpdates(page: Int): MangasPage = getMangaList(baseUrl.toHttpUrl().newBuilder().addPathSegment(latestUrlSlug), page)
@@ -73,7 +92,7 @@ abstract class InitManga :
                 .addQueryParameter("term", query)
                 .addQueryParameter("page", page.toString())
                 .build()
-            val results = client.get(url).parseAs<List<SearchDto>>()
+            val results = client.get(url, Fetch.XHR).parseAs<List<SearchDto>>()
             // Search also returns other post types (stickers); the endpoint has no type filter
             val mangas = results.filter { it.postType == "manga" }.map { it.toSManga() }
             return MangasPage(mangas, results.size == SEARCH_PAGE_SIZE)
@@ -90,7 +109,7 @@ abstract class InitManga :
 
     private suspend fun getMangaList(url: HttpUrl.Builder, page: Int): MangasPage {
         if (page > 1) url.addPathSegment("page").addPathSegment(page.toString())
-        val document = client.get(url.addPathSegment("").build()).asJsoup()
+        val document = client.get(url.addPathSegment("").build(), Fetch.DOCUMENT).asJsoup()
 
         val mangas = document.select("div.manga-card, div.manga-item-grid > div.uk-panel").map { card ->
             SManga.create().apply {
@@ -122,24 +141,39 @@ abstract class InitManga :
         fetchChapters: Boolean,
     ): SMangaUpdate {
         val mangaUrl = getMangaUrl(manga)
-        val document = client.get(mangaUrl).asJsoup()
+        val document = client.get(mangaUrl, Fetch.DOCUMENT).asJsoup()
 
         manga.apply {
             title = document.selectFirst("h1")!!.text()
             description = buildString {
-                document.selectFirst("div#manga-description")?.text()?.let(::append)
-                document.selectFirst("span#comic-othername")?.textOrNull()?.let { append("\n\nAlternatif Başlık: $it") }
+                document.selectFirst("div#manga-description")?.let { element ->
+                    element.select("p, h1, h2, h3, h4, h5, h6, li").ifEmpty { listOf(element) }.mapNotNull { it.textOrNull() }.joinTo(this, "\n\n")
+                }
+                document.selectFirst("span#comic-othername")?.textOrNull()?.let { append("\n\n$altTitleLabel: $it") }
             }.trim().ifEmpty { null }
             author = document.infoValue(authorLabel)
             artist = document.infoValue(artistLabel)
             genre = document.select("div#genre-tags a:not(.uk-disabled)").joinToString { it.text() }.ifEmpty { null }
-            status = parseStatus(document.selectFirst("div.story-cover-wrap span.manga-status-ribbon"))
-            thumbnail_url = document.selectFirst("a.story-cover img")?.imgAttr()
+            status = parseStatus(document)
+            thumbnail_url = document.selectFirst("meta[property=og:image]")?.attrOrNull("content")
+                ?: document.selectFirst("a.story-cover img")?.imgAttr()
         }
 
         val chapterList = if (fetchChapters) getChapterList(document, mangaUrl) else chapters
         return SMangaUpdate(manga, chapterList)
     }
+
+    override val supportsRelatedMangas = true
+
+    override suspend fun fetchRelatedMangaList(manga: SManga): List<SManga> = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
+        .select("div.manga-item-slider")
+        .map { card ->
+            SManga.create().apply {
+                setUrlWithoutDomain(card.selectFirst("a[href]")!!.absUrl("href"))
+                title = card.selectFirst("h3")!!.text()
+                thumbnail_url = card.selectFirst("img")?.imgAttr()
+            }
+        }
 
     private fun Document.infoValue(label: String): String? = selectFirst("div.manga-info-details")
         ?.textNodes()
@@ -147,12 +181,19 @@ abstract class InitManga :
         ?.nextElementSibling()
         ?.textOrNull()
 
-    private fun parseStatus(ribbon: Element?): Int = when (ribbon?.classNames()?.firstOrNull { it.startsWith("ribbon-") }) {
-        "ribbon-ongoing", "ribbon-caught_up" -> SManga.ONGOING
-        "ribbon-completed" -> SManga.COMPLETED
-        "ribbon-season_end", "ribbon-source_hiatus" -> SManga.ON_HIATUS
-        "ribbon-dropped" -> SManga.CANCELLED
-        else -> SManga.UNKNOWN
+    // Ribbon class key, else the same key from the JSON-LD, else the label
+    private fun parseStatus(document: Document): Int {
+        val key = document.selectFirst("div.story-cover-wrap span.manga-status-ribbon")
+            ?.classNames()?.firstOrNull { it.startsWith("ribbon-") }?.removePrefix("ribbon-")
+            ?: document.select("script[type=application/ld+json]").firstNotNullOfOrNull { LD_STATUS_REGEX.find(it.data())?.groupValues?.get(1) }
+            ?: document.selectFirst("#manga-status")?.text()?.lowercase()?.replace(' ', '_')
+        return when (key) {
+            "ongoing", "caught_up" -> SManga.ONGOING
+            "completed" -> SManga.COMPLETED
+            "season_end", "source_hiatus" -> SManga.ON_HIATUS
+            "dropped" -> SManga.CANCELLED
+            else -> SManga.UNKNOWN
+        }
     }
 
     private suspend fun getChapterList(document: Document, mangaUrl: String): List<SChapter> {
@@ -183,7 +224,7 @@ abstract class InitManga :
                         if (title.isNotEmpty()) append(" - $title")
                     }
                 }
-                date_upload = chapterDateFormat.tryParseDateTime(chapter.createdAt, istanbulZone)
+                date_upload = chapterDateFormat.tryParseDateTime(chapter.createdAt, siteZone)
             }
         }
     }
@@ -194,31 +235,64 @@ abstract class InitManga :
             .addQueryParameter("per_page", "50")
             .addQueryParameter("paged", page.toString())
             .build()
-        return client.get(url).parseAs()
+        return client.get(url, Fetch.XHR).parseAs()
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val chapterUrl = getChapterUrl(chapter)
-        val document = client.get(chapterUrl).asJsoup()
+        val document = client.get(chapterUrl, Fetch.DOCUMENT).asJsoup()
         if (document.selectFirst("div.lock-card") != null) return emptyList()
 
         val scripts = document.scriptContents()
-        val payload = scripts.firstNotNullOfOrNull { ENCRYPTED_CHAPTER_REGEX.find(it) }
-            ?.groupValues?.get(1)?.parseAs<EncryptedPayloadDto>()
-            ?: return document.select("div#chapter-content > img").toPages()
-        val initMangaData = scripts.firstNotNullOf { INIT_MANGA_DATA_REGEX.find(it) }
-            .groupValues[1].parseAs<InitMangaDataDto>()
+        document.selectFirst("div.imip-protected-gallery")?.let { return getProtectedPages(it, scripts, chapterUrl) }
 
+        val payload = scripts.firstOrNull { "\"ciphertext\"" in it }?.objectLiteral()?.parseAs<EncryptedPayloadDto>()
+            ?: return document.select("div#chapter-content > img").toPages()
+        val initMangaData = scripts.first { "\"decryption_key\"" in it }.objectLiteral().parseAs<InitMangaDataDto>()
         val key = if (payload.salt != null) {
-            passphraseKey(initMangaData.decryptionKey!!, payload.salt)
+            passphraseKey(initMangaData.decryptionKey, payload.salt)
         } else {
-            fetchChapterKey(payload, initMangaData, chapterUrl)
+            fetchChapterKey(payload, initMangaData.nonce, chapterUrl)
         }
         val content = Base64.decode(payload.ciphertext, Base64.DEFAULT)
             .aesDecrypt(aesCbc(key, payload.iv.decodeHex()))
             .decodeToString()
 
         return Jsoup.parseBodyFragment(content, baseUrl).select("img, canvas[data-enc]").toPages()
+    }
+
+    private suspend fun getProtectedPages(gallery: Element, scripts: List<String>, chapterUrl: String): List<Page> {
+        val vault = scripts.first { "admin-ajax" in it && "\"nonce\"" in it }.objectLiteral().parseAs<ImageVaultDto>()
+        val chapterId = gallery.attr("data-cid")
+        val body = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("action", "imip_gate_unlock")
+            .addFormDataPart("cid", chapterId)
+            .addFormDataPart("nonce", vault.nonce)
+            .addFormDataPart("tok", vault.tok)
+            .addFormDataPart("p", ImageProtector.proof(vault.tok, chapterId))
+            .addFormDataPart("e", gallery.attrOrNull("data-e") ?: "0")
+            .addFormDataPart("g", gallery.attr("data-g"))
+            .build()
+        val gate = client.post(vault.url, Fetch.XHR.from(chapterUrl), body).parseAs<ImageKeyResponseDto>().data
+        val (key, imageUrls) = ImageProtector.unlock(gate, vault.tok, chapterId)
+
+        return imageUrls.mapIndexed { i, url ->
+            Page(i, imageUrl = url.toHttpUrl().newBuilder().fragment("$IMAGE_KEY_FRAGMENT$key").build().toString())
+        }
+    }
+
+    private fun decryptImage(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        val key = request.url.fragment?.takeIf { it.startsWith(IMAGE_KEY_FRAGMENT) }?.removePrefix(IMAGE_KEY_FRAGMENT)
+            ?: return chain.proceed(request)
+        val response = chain.proceed(request)
+        if (!response.isSuccessful) return response
+
+        // The real image header sits at the end of the file, so the whole body is needed
+        val data = response.body.use { body -> Buffer().apply { writeAll(body.source()) } }
+        val image = ImageProtector.decrypt(data, key, response.body.contentType()) ?: throw IOException("Failed to decrypt image")
+        return response.newBuilder().body(image).build()
     }
 
     // Reader data is in inline scripts or base64 data: scripts
@@ -228,28 +302,65 @@ abstract class InitManga :
             ?: script.data()
     }
 
+    private fun String.objectLiteral(): String = substring(indexOf('{'), lastIndexOf('}') + 1)
+
     private fun passphraseKey(decryptionKey: String, salt: String): ByteArray {
         val passphrase = Base64.decode(decryptionKey, Base64.DEFAULT).decodeToString()
         val spec = PBEKeySpec(passphrase.toCharArray(), salt.decodeHex(), 999, 256)
         return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA512").generateSecret(spec).encoded
     }
 
-    private suspend fun fetchChapterKey(payload: EncryptedPayloadDto, initMangaData: InitMangaDataDto, chapterUrl: String): ByteArray {
-        val body = ChapterKeyRequestDto(payload.cid!!, payload.e!!, payload.g!!).toJsonRequestBody()
-        val keyUrl = "${initMangaData.restUrl}/chapter-key"
-        fun keyHeaders(nonce: String?) = headers.newBuilder()
-            .set("Referer", chapterUrl)
-            .apply { if (nonce != null) set("X-WP-Nonce", nonce) }
-            .build()
-
-        // The endpoint also answers without a nonce
-        val nonce = initMangaData.nonce?.takeIf { it.isNotEmpty() }
-        if (nonce != null) {
-            client.post(keyUrl, keyHeaders(nonce), body, ensureSuccess = false).use { response ->
-                if (response.isSuccessful) return response.parseAs<ChapterKeyResponseDto>().key.decodeHex()
-            }
+    private suspend fun fetchChapterKey(payload: EncryptedPayloadDto, nonce: String?, chapterUrl: String): ByteArray {
+        var response = postChapterKey(payload, nonce, chapterUrl)
+        // Site reader resends with the token after its "Load chapter" button, which takes clicks 300 ms after it shows
+        val token = response.data?.token
+        if (response.code == "imc_challenge_required" && token != null) {
+            delay(500.milliseconds)
+            response = postChapterKey(payload, nonce, chapterUrl, token)
         }
-        return client.post(keyUrl, keyHeaders(null), body).parseAs<ChapterKeyResponseDto>().key.decodeHex()
+        val key = response.key ?: throw Exception(
+            when (response.code) {
+                "imc_rate_limited" -> "Loading too quickly, wait a bit and retry"
+                else -> "Open the chapter in WebView" + response.code?.let { " ($it)" }.orEmpty()
+            },
+        )
+        return key.decodeHex()
+    }
+
+    private suspend fun postChapterKey(
+        payload: EncryptedPayloadDto,
+        nonce: String?,
+        chapterUrl: String,
+        challengeToken: String = "",
+    ): ChapterKeyResponseDto {
+        val keyHeaders = headers.newBuilder().apply {
+            if (!nonce.isNullOrEmpty()) set("X-WP-Nonce", nonce)
+        }.build()
+        val body = ChapterKeyRequestDto(
+            chapterId = payload.cid!!,
+            epoch = payload.e!!,
+            grant = payload.g!!,
+            // Site's headless check report for a clean browser
+            verdict = "pass",
+            score = 0,
+            codes = emptyList(),
+            challengeToken = challengeToken,
+        ).toJsonRequestBody()
+        val response = client.post(
+            "$baseUrl/wp-json/initmanga/v1/chapter-key",
+            keyHeaders,
+            Fetch.XHR.from(chapterUrl),
+            body,
+            ensureSuccess = false,
+        )
+        if (response.body.contentType()?.subtype != "json") {
+            response.close()
+            throw HttpException(response.code)
+        }
+        val result = response.parseAs<ChapterKeyResponseDto>()
+        // Site reader retries without the nonce when it has expired
+        if (nonce.isNullOrEmpty() || result.code != "rest_cookie_invalid_nonce") return result
+        return postChapterKey(payload, nonce = null, chapterUrl, challengeToken)
     }
 
     private fun Elements.toPages(): List<Page> = mapNotNull { element ->
@@ -268,7 +379,7 @@ abstract class InitManga :
 
     override suspend fun fetchFilterData(): JsonElement {
         val url = baseUrl.toHttpUrl().newBuilder().addPathSegment(mangaUrlDirectory).addPathSegment("").build()
-        val document = client.get(url).asJsoup()
+        val document = client.get(url, Fetch.DOCUMENT).asJsoup()
         return document.select("ul.uk-list.uk-text-small a")
             .map { GenreData(it.ownText(), it.absUrl("href").toHttpUrl().encodedPath) }
             .toJsonElement()
@@ -294,10 +405,9 @@ abstract class InitManga :
         private const val PREF_HIDE_LOCKED_KEY = "pref_hide_locked_chapters"
         private const val PREF_HIDE_LOCKED_DEFAULT = false
         private const val SEARCH_PAGE_SIZE = 10
-        private val ENCRYPTED_CHAPTER_REGEX = Regex("""InitMangaEncryptedChapter\s*=\s*(\{.*?\})\s*(?:;|$)""", RegexOption.DOT_MATCHES_ALL)
-        private val INIT_MANGA_DATA_REGEX = Regex("""InitMangaData\s*=\s*(\{.*?\})\s*(?:;|$)""", RegexOption.DOT_MATCHES_ALL)
+        private const val IMAGE_KEY_FRAGMENT = "imip="
         private val POST_ID_REGEX = Regex("""postid-(\d+)""")
+        private val LD_STATUS_REGEX = Regex(""""name":"status","value":"([a-z_]+)"""")
         private val chapterDateFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.ROOT)
-        private val istanbulZone = ZoneId.of("Europe/Istanbul")
     }
 }

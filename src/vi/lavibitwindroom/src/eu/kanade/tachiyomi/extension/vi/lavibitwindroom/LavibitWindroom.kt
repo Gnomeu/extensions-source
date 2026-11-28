@@ -5,11 +5,12 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.stringOrNull
@@ -34,7 +35,7 @@ abstract class LavibitWindroom : KeiSource() {
             .set("Accept-Profile", "public")
             .build()
 
-    private suspend fun apiGet(url: HttpUrl): Response = client.get(url, apiHeaders)
+    private suspend fun apiGet(url: HttpUrl): Response = client.get(url, apiHeaders, Fetch.XHR)
 
     private fun apiUrlBuilder() = "$apiUrl/series".toHttpUrl().newBuilder()
         .addQueryParameter("select", seriesSelect)

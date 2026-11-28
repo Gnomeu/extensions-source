@@ -6,13 +6,13 @@ plugins {
 
 keiyoushi {
     name = "Soul Scans"
-    versionCode = 1
+    versionCode = 3
     contentWarning = ContentWarning.SAFE
     libVersion = "1.6"
     theme = "loneseal"
 
     source {
-        baseUrl = "https://v1.soulscans.org"
+        baseUrl = "https://s2.soulscans.fit"
         lang = "id"
     }
 }

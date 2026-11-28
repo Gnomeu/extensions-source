@@ -7,13 +7,15 @@ plugins {
 keiyoushi {
     name = "Ikiru"
     pkgName = "id.mangatale"
-    versionCode = 61
-    contentWarning = ContentWarning.SAFE
+    versionCode = 66
+    contentWarning = ContentWarning.MIXED
     libVersion = "1.6"
 
     source {
         lang = "id"
-        baseUrl = "https://09.ikiru.wtf"
+        baseUrl {
+            custom("https://v1.ikiru.wtf")
+        }
         versionId = 2
     }
 }

@@ -5,14 +5,13 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.asJsoup
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -25,12 +24,12 @@ abstract class MangaRw : KeiSource() {
     override fun OkHttpClient.Builder.configureClient() = rateLimit(3, 1.seconds)
 
     override suspend fun getPopularManga(page: Int): MangasPage {
-        val document = client.get("$baseUrl/?page=$page").asJsoup()
+        val document = client.get("$baseUrl/?page=$page", Fetch.DOCUMENT).asJsoup()
         return parseMangaList(document)
     }
 
     override suspend fun getLatestUpdates(page: Int): MangasPage {
-        val document = client.get("$baseUrl/browse?page=$page").asJsoup()
+        val document = client.get("$baseUrl/browse?page=$page", Fetch.DOCUMENT).asJsoup()
         return parseMangaList(document)
     }
 
@@ -39,7 +38,7 @@ abstract class MangaRw : KeiSource() {
             .addQueryParameter("page", page.toString())
             .addQueryParameter("search", query)
             .build()
-        val document = client.get(url).asJsoup()
+        val document = client.get(url, Fetch.DOCUMENT).asJsoup()
         return parseMangaList(document)
     }
 
@@ -70,10 +69,10 @@ abstract class MangaRw : KeiSource() {
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
-        val detailsDeferred = async {
+    ): SMangaUpdate = SMangaUpdate(
+        manga = {
             if (fetchDetails) {
-                val document = client.get(baseUrl + manga.url).asJsoup()
+                val document = client.get(baseUrl + manga.url, Fetch.DOCUMENT).asJsoup()
                 manga.apply {
                     title = document.selectFirst("h1")?.text()?.trim() ?: title
                     thumbnail_url = document.selectFirst("img[src*=covers]")?.absUrl("src")
@@ -83,12 +82,11 @@ abstract class MangaRw : KeiSource() {
             } else {
                 manga
             }
-        }
-
-        val chaptersDeferred = async {
+        },
+        chapters = {
             if (fetchChapters) {
                 val mangaId = "$baseUrl${manga.url}".toHttpUrl().pathSegments.last()
-                val response = client.get("$baseUrl/api/v1/chapters?id=$mangaId").asJsoup()
+                val response = client.get("$baseUrl/api/v1/chapters?id=$mangaId", Fetch.XHR).asJsoup()
                 response.select("option").mapNotNull { option ->
                     val name = option.text().trim()
                     if (name.isEmpty() || option.attr("value").isEmpty()) return@mapNotNull null
@@ -101,10 +99,8 @@ abstract class MangaRw : KeiSource() {
             } else {
                 chapters
             }
-        }
-
-        SMangaUpdate(detailsDeferred.await(), chaptersDeferred.await())
-    }
+        },
+    )
 
     private fun parseChapterNumber(name: String): Float? {
         val match = Regex("第(\\d+(?:\\.\\d+)?)話").find(name) ?: return null
@@ -112,7 +108,7 @@ abstract class MangaRw : KeiSource() {
     }
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val document = client.get(baseUrl + chapter.url).asJsoup()
+        val document = client.get(baseUrl + chapter.url, Fetch.DOCUMENT).asJsoup()
         return document.select("img[src*=mangabuzz], img[data-src*=mangabuzz]").mapIndexed { index, img ->
             val imageUrl = img.attr("data-src").ifBlank { img.attr("src") }
             Page(index, imageUrl = imageUrl)

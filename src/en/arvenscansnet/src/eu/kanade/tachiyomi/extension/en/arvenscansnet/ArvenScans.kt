@@ -10,10 +10,11 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
@@ -33,19 +34,21 @@ abstract class ArvenScans :
 
     private val preferences: SharedPreferences by getPreferencesLazy()
 
+    private val apiUrl get() = "https://api.${baseUrl.toHttpUrl().host}"
+
     override suspend fun getPopularManga(page: Int): MangasPage {
-        val url = "$API_URL/works/most-read".toHttpUrl().newBuilder()
+        val url = "$apiUrl/works/most-read".toHttpUrl().newBuilder()
             .addQueryParameter("limit", "20")
             .build()
-        val works = client.get(url).parseAs<DataDto<List<WorkDto>>>().data
-        return MangasPage(works.map { it.toSManga(API_URL) }, false)
+        val works = client.get(url, Fetch.XHR).parseAs<DataDto<List<WorkDto>>>().data
+        return MangasPage(works.map { it.toSManga(apiUrl) }, false)
     }
 
     override suspend fun getLatestUpdates(page: Int): MangasPage = getSearchMangaList(page, "", FilterList(SortFilter()))
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val genre = filters.firstInstanceOrNull<GenreFilter>()?.slug
-        val url = API_URL.toHttpUrl().newBuilder().apply {
+        val url = apiUrl.toHttpUrl().newBuilder().apply {
             if (query.isBlank() && genre != null) {
                 addPathSegments("genres/$genre/works")
             } else {
@@ -56,8 +59,8 @@ abstract class ArvenScans :
             addQueryParameter("page", page.toString())
             addQueryParameter("limit", "24")
         }.build()
-        val data = client.get(url).parseAs<PagedDto<WorkDto>>()
-        return MangasPage(data.data.map { it.toSManga(API_URL) }, data.hasNextPage)
+        val data = client.get(url, Fetch.XHR).parseAs<PagedDto<WorkDto>>()
+        return MangasPage(data.data.map { it.toSManga(apiUrl) }, data.hasNextPage)
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
@@ -66,19 +69,19 @@ abstract class ArvenScans :
         val workId = when (segments.firstOrNull()) {
             "series" -> {
                 val slug = segments.getOrNull(1)?.takeIf { it.isNotEmpty() } ?: return null
-                val resolveUrl = API_URL.toHttpUrl().newBuilder()
+                val resolveUrl = apiUrl.toHttpUrl().newBuilder()
                     .addPathSegments("resolve/work")
                     .addPathSegment(slug)
                     .build()
-                client.get(resolveUrl).parseAs<WorkIdDto>().workId
+                client.get(resolveUrl, Fetch.XHR).parseAs<WorkIdDto>().workId
             }
             "reader" -> {
                 val chapterId = segments.getOrNull(1)?.takeIf { it.isNotEmpty() } ?: return null
-                val chapterUrl = API_URL.toHttpUrl().newBuilder()
+                val chapterUrl = apiUrl.toHttpUrl().newBuilder()
                     .addPathSegment("chapters")
                     .addPathSegment(chapterId)
                     .build()
-                client.get(chapterUrl).parseAs<WorkIdDto>().workId
+                client.get(chapterUrl, Fetch.XHR).parseAs<WorkIdDto>().workId
             }
             else -> return null
         }
@@ -96,9 +99,9 @@ abstract class ArvenScans :
     ): SMangaUpdate = coroutineScope {
         val details = if (fetchDetails) {
             async {
-                val genres = async { client.get("$API_URL/works/${manga.url}/genres").parseAs<DataDto<List<GenreDto>>>().data }
-                val work = client.get("$API_URL/works/${manga.url}").parseAs<WorkDto>()
-                work.toSManga(API_URL, genres.await())
+                val genres = async { client.get("$apiUrl/works/${manga.url}/genres", Fetch.XHR).parseAs<DataDto<List<GenreDto>>>().data }
+                val work = client.get("$apiUrl/works/${manga.url}", Fetch.XHR).parseAs<WorkDto>()
+                work.toSManga(apiUrl, genres.await())
             }
         } else {
             null
@@ -108,14 +111,14 @@ abstract class ArvenScans :
     }
 
     private suspend fun fetchChapters(workId: String): List<SChapter> = coroutineScope {
-        fun pageUrl(page: Int) = "$API_URL/works/$workId/chapters".toHttpUrl().newBuilder()
+        fun pageUrl(page: Int) = "$apiUrl/works/$workId/chapters".toHttpUrl().newBuilder()
             .addQueryParameter("page", page.toString())
             .addQueryParameter("limit", "100")
             .addQueryParameter("order", "desc")
             .build()
-        val first = client.get(pageUrl(1)).parseAs<PagedDto<ChapterDto>>()
+        val first = client.get(pageUrl(1), Fetch.XHR).parseAs<PagedDto<ChapterDto>>()
         val rest = (2..first.totalPages).map { page ->
-            async { client.get(pageUrl(page)).parseAs<PagedDto<ChapterDto>>().data }
+            async { client.get(pageUrl(page), Fetch.XHR).parseAs<PagedDto<ChapterDto>>().data }
         }.awaitAll()
         val showPaid = preferences.getBoolean(SHOW_PAID_PREF, false)
         (first.data + rest.flatten())
@@ -126,13 +129,13 @@ abstract class ArvenScans :
     override fun getChapterUrl(chapter: SChapter): String = "$baseUrl/reader/${chapter.url}"
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val images = client.get("$API_URL/chapters/${chapter.url}").parseAs<ChapterPagesDto>().images
-        return images.mapIndexed { index, path -> Page(index, imageUrl = API_URL + path) }
+        val images = client.get("$apiUrl/chapters/${chapter.url}", Fetch.XHR).parseAs<ChapterPagesDto>().images
+        return images.mapIndexed { index, path -> Page(index, imageUrl = apiUrl + path) }
     }
 
     override val supportsFilterFetching: Boolean get() = true
 
-    override suspend fun fetchFilterData(): JsonElement = client.get("$API_URL/genres").parseAs<DataDto<List<GenreDto>>>().data
+    override suspend fun fetchFilterData(): JsonElement = client.get("$apiUrl/genres", Fetch.XHR).parseAs<DataDto<List<GenreDto>>>().data
         .filter { (it.workCount ?: 0) > 0 }
         .toJsonElement()
 
@@ -156,7 +159,6 @@ abstract class ArvenScans :
     }
 
     companion object {
-        private const val API_URL = "https://api.arvenscans.net"
         private const val SHOW_PAID_PREF = "show_paid_chapters"
     }
 }

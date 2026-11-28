@@ -6,15 +6,14 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.parseAs
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -22,6 +21,7 @@ import okhttp3.OkHttpClient
 
 @Source
 abstract class MangaRaw : KeiSource() {
+
     private val apiUrl = "https://api.mangarw.com/api/v1"
 
     override fun OkHttpClient.Builder.configureClient() = rateLimit(2)
@@ -42,7 +42,7 @@ abstract class MangaRaw : KeiSource() {
                 .addQueryParameter("limit", "24")
                 .addQueryParameter("sort", sort)
                 .build()
-        return client.get(url).parseAs<MangaListDto>().toMangasPage()
+        return client.get(url, Fetch.XHR).parseAs<MangaListDto>().toMangasPage()
     }
 
     override suspend fun getSearchMangaList(
@@ -59,7 +59,7 @@ abstract class MangaRaw : KeiSource() {
                 .newBuilder()
                 .addQueryParameter("keyword", query)
                 .build()
-        return client.get(url).parseAs<MangaListDto>().toMangasPage()
+        return client.get(url, Fetch.XHR).parseAs<MangaListDto>().toMangasPage()
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
@@ -67,7 +67,7 @@ abstract class MangaRaw : KeiSource() {
         if (url.pathSegments.firstOrNull() != "manga") return null
         val id = url.pathSegments.getOrNull(1)?.toLongOrNull() ?: return null
         return client
-            .get("$apiUrl/manga/$id")
+            .get("$apiUrl/manga/$id", Fetch.XHR)
             .parseAs<ApiResponse<MangaDto>>()
             .data
             .toSManga()
@@ -80,38 +80,35 @@ abstract class MangaRaw : KeiSource() {
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
-        val details =
-            async {
-                if (fetchDetails) {
-                    client
-                        .get("$apiUrl/manga/${manga.url}")
-                        .parseAs<ApiResponse<MangaDto>>()
-                        .data
-                        .toSManga()
-                } else {
-                    manga
-                }
+    ): SMangaUpdate = SMangaUpdate(
+        manga = {
+            if (fetchDetails) {
+                client
+                    .get("$apiUrl/manga/${manga.url}", Fetch.XHR)
+                    .parseAs<ApiResponse<MangaDto>>()
+                    .data
+                    .toSManga()
+            } else {
+                manga
             }
-        val chapterList =
-            async {
-                if (fetchChapters) {
-                    client
-                        .get("$apiUrl/manga/${manga.url}/chapters?order=desc")
-                        .parseAs<ApiResponse<List<ChapterDto>>>()
-                        .data
-                        .map { it.toSChapter() }
-                } else {
-                    chapters
-                }
+        },
+        chapters = {
+            if (fetchChapters) {
+                client
+                    .get("$apiUrl/manga/${manga.url}/chapters?order=desc", Fetch.XHR)
+                    .parseAs<ApiResponse<List<ChapterDto>>>()
+                    .data
+                    .map { it.toSChapter() }
+            } else {
+                chapters
             }
-        SMangaUpdate(details.await(), chapterList.await())
-    }
+        },
+    )
 
     override fun getChapterUrl(chapter: SChapter) = "$baseUrl/chapter/${chapter.url}"
 
     override suspend fun getPageList(chapter: SChapter): List<Page> = client
-        .get("$apiUrl/chapter/${chapter.url}")
+        .get("$apiUrl/chapter/${chapter.url}", Fetch.XHR)
         .parseAs<ApiResponse<ReaderDto>>()
         .data
         .toPages()

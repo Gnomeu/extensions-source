@@ -5,9 +5,10 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.parseAs
 import kotlinx.coroutines.async
@@ -17,6 +18,7 @@ import kotlinx.serialization.json.JsonElement
 import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 
 enum class UrlLayout(
     private val mangaPrefix: String,
@@ -47,12 +49,18 @@ abstract class LoneSeal : KeiSource() {
     protected open val includeChapterTitle = false
     protected open val includeSeriesTagFilter = false
     protected open val includeProjectOnlyFilter = false
+    protected open val includeOrientationFilter = false
+
+    override fun OkHttpClient.Builder.configureClient() = addUnscrambleInterceptor()
+
+    protected fun OkHttpClient.Builder.addUnscrambleInterceptor() = addInterceptor(UnscrambleInterceptor())
 
     override suspend fun getPopularManga(page: Int) = client.get(
         searchUrl(page) {
             addQueryParameter("sort", "views")
             addQueryParameter("order", "desc")
         },
+        Fetch.XHR,
     ).parseAs<SearchResponseDto>().toMangasPage(page, urlLayout)
 
     override suspend fun getLatestUpdates(page: Int): MangasPage {
@@ -60,7 +68,7 @@ abstract class LoneSeal : KeiSource() {
             .addQueryParameter("sections", "latest_comic_updates")
             .addQueryParameter("updateLimit", "240") // Default: 12, 35. Max: 35, 100, 720.
             .build()
-        val response = client.get(url).parseAs<HomeSectionsDto>()
+        val response = client.get(url, Fetch.XHR).parseAs<HomeSectionsDto>()
         return MangasPage(response.latestComicUpdates.map { it.toSManga(urlLayout) }, false)
     }
 
@@ -89,6 +97,7 @@ abstract class LoneSeal : KeiSource() {
                 if (query.isNotBlank()) addQueryParameter("q", query)
                 filters.filterIsInstance<UriQueryFilter>().forEach { it.addToQuery(this) }
             },
+            Fetch.XHR,
         ).parseAs<SearchResponseDto>().toMangasPage(page, urlLayout)
 
         return when (selectedSort) {
@@ -110,7 +119,7 @@ abstract class LoneSeal : KeiSource() {
         if (segments.firstOrNull() != mangaUrlDirectory) return null
         if (segments.getOrNull(2) == "chapter") return null
         val slug = segments.getOrNull(1) ?: return null
-        return client.get("$apiUrl/series/comic/$slug")
+        return client.get("$apiUrl/series/comic/$slug", Fetch.XHR)
             .parseAs<SeriesDetailDto>()
             .toSManga(urlLayout)
             .apply { initialized = true }
@@ -122,7 +131,7 @@ abstract class LoneSeal : KeiSource() {
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val detail = client.get("$apiUrl/series/comic/${mangaSlug(manga.url)}")
+        val detail = client.get("$apiUrl/series/comic/${mangaSlug(manga.url)}", apiHeaders(), Fetch.XHR)
             .parseAs<SeriesDetailDto>()
         return SMangaUpdate(
             detail.toSManga(urlLayout),
@@ -134,7 +143,7 @@ abstract class LoneSeal : KeiSource() {
 
     override suspend fun fetchRelatedMangaList(manga: SManga): List<SManga> {
         val slug = mangaSlug(manga.url)
-        val detail = client.get("$apiUrl/series/comic/$slug").parseAs<SeriesDetailDto>()
+        val detail = client.get("$apiUrl/series/comic/$slug", Fetch.XHR).parseAs<SeriesDetailDto>()
         val keywords = detail.synopsis?.relatedKeywords().orEmpty()
         val genre = detail.genres.firstOrNull { it.slug !in overloadedGenres }?.slug
         val results = coroutineScope {
@@ -150,20 +159,23 @@ abstract class LoneSeal : KeiSource() {
             .map { it.toSManga(urlLayout) }
     }
 
-    private suspend fun searchByKeyword(keyword: String): List<MangaDto> = client.get(searchUrl(1) { addQueryParameter("q", keyword) })
+    private suspend fun searchByKeyword(keyword: String): List<MangaDto> = client.get(searchUrl(1) { addQueryParameter("q", keyword) }, Fetch.XHR)
         .parseAs<SearchResponseDto>().data
 
-    private suspend fun searchByGenre(genre: String): List<MangaDto> = client.get(searchUrl(1) { addQueryParameter("genre", genre) })
+    private suspend fun searchByGenre(genre: String): List<MangaDto> = client.get(searchUrl(1) { addQueryParameter("genre", genre) }, Fetch.XHR)
         .parseAs<SearchResponseDto>().data
 
-    protected open suspend fun Headers.Builder.configureChapterHeaders() = this
+    protected open suspend fun Headers.Builder.configureApiHeaders() = this
 
-    private suspend fun chapterHeaders() = headersBuilder().apply { configureChapterHeaders() }.build()
+    private suspend fun apiHeaders() = headersBuilder().apply { configureApiHeaders() }.build()
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val (seriesSlug, chapterSlug) = chapterParts(chapter.url)
-        val dto = client.get("$apiUrl/series/comic/$seriesSlug/chapter/$chapterSlug", chapterHeaders())
+        val dto = client.get("$apiUrl/series/comic/$seriesSlug/chapter/$chapterSlug", apiHeaders(), Fetch.XHR)
             .parseAs<ChapterPagesResponseDto>()
+        if (dto.chapter.isScrambled && dto.chapter.pages.isNotEmpty() && dto.chapter.pages.all { it.scrambleData == null }) {
+            error("Gambar bab ini diacak tanpa kunci dari situs")
+        }
         val pages = toPageList(dto)
         if (pages.isEmpty()) onEmptyPages(dto)
         return pages
@@ -171,11 +183,14 @@ abstract class LoneSeal : KeiSource() {
 
     protected open fun onEmptyPages(dto: ChapterPagesResponseDto) = Unit
 
-    protected open fun toPageList(dto: ChapterPagesResponseDto) = dto.chapter.pages.mapIndexed { index, page -> Page(index, imageUrl = page.imageUrl.toFullResolutionImageUrl()) }
+    protected open fun toPageList(dto: ChapterPagesResponseDto) = dto.chapter.pages.mapIndexed { index, page ->
+        val url = page.imageUrl.toFullResolutionImageUrl()
+        Page(index, imageUrl = page.scrambleData?.let { url.toHttpUrl().newBuilder().fragment(it).toString() } ?: url)
+    }
 
     override val supportsFilterFetching = true
 
-    override suspend fun fetchFilterData() = client.get("$apiUrl/genres").parseAs<JsonElement>()
+    override suspend fun fetchFilterData() = client.get("$apiUrl/genres", Fetch.XHR).parseAs<JsonElement>()
 
     override fun getFilterList(data: JsonElement?) = FilterList(
         buildList {
@@ -188,6 +203,9 @@ abstract class LoneSeal : KeiSource() {
             add(ReadingFilter(readingOptions))
             if (includeSeriesTagFilter) {
                 add(SelectFilter("Tag", "series_tag", seriesTagOptions))
+            }
+            if (includeOrientationFilter) {
+                add(SelectFilter("Orientation", "orientation", orientationOptions))
             }
             if (includeProjectOnlyFilter) {
                 add(CheckBoxFilter("Project Only", "project_only"))

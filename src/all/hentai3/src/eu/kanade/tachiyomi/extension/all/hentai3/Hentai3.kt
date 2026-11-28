@@ -8,11 +8,12 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import eu.kanade.tachiyomi.source.model.UpdateStrategy
 import keiyoushi.annotation.Source
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.tryParse
@@ -20,8 +21,8 @@ import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.jsoup.nodes.Document
-import java.text.SimpleDateFormat
 import java.util.Locale
+import kotlin.time.Instant
 
 @Source
 abstract class Hentai3 :
@@ -69,7 +70,7 @@ abstract class Hentai3 :
         } else {
             "$baseUrl/search?q=pages%3A>0&page=$page&sort=popular"
         }
-        val doc = client.get(url).asJsoup()
+        val doc = client.get(url, Fetch.DOCUMENT).asJsoup()
         return parseMangasPage(doc)
     }
 
@@ -79,7 +80,7 @@ abstract class Hentai3 :
         } else {
             "$baseUrl/search?q=pages%3A>0&page=$page"
         }
-        val doc = client.get(url).asJsoup()
+        val doc = client.get(url, Fetch.DOCUMENT).asJsoup()
         return parseMangasPage(doc)
     }
 
@@ -144,7 +145,7 @@ abstract class Hentai3 :
             addQueryParameter("sort", sort)
         }.build()
 
-        return parseMangasPage(client.get(url).asJsoup())
+        return parseMangasPage(client.get(url, Fetch.DOCUMENT).asJsoup())
     }
 
     override fun getFilterList(data: JsonElement?): FilterList = getFilters()
@@ -155,7 +156,7 @@ abstract class Hentai3 :
         if (url.pathSegments.getOrNull(0) != "d") return null
 
         return url.pathSegments.getOrNull(1)?.let { id ->
-            parseMangaDetails(client.get("$baseUrl/d/$id").asJsoup())
+            parseMangaDetails(client.get("$baseUrl/d/$id", Fetch.DOCUMENT).asJsoup())
         }
     }
 
@@ -211,7 +212,7 @@ abstract class Hentai3 :
         SChapter.create().apply {
             name = "Chapter"
             setUrlWithoutDomain(doc.location())
-            date_upload = dateFormat.tryParse(doc.select("time").attr("datetime"))
+            date_upload = Instant.tryParse(doc.select("time").attr("datetime"))
         },
     )
 
@@ -221,7 +222,7 @@ abstract class Hentai3 :
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val doc = client.get(getMangaUrl(manga)).asJsoup()
+        val doc = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
         return SMangaUpdate(parseMangaDetails(doc), parseChapterList(doc))
     }
 
@@ -229,7 +230,7 @@ abstract class Hentai3 :
     override val supportsRelatedMangas = true
 
     override suspend fun fetchRelatedMangaList(manga: SManga): List<SManga> {
-        val doc = client.get(getMangaUrl(manga)).asJsoup()
+        val doc = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
         return doc.select("#similar-content .doujin-col .doujin a.cover").mapNotNull { link ->
             SManga.create().apply {
                 title = link.selectFirst(".title")!!.text()
@@ -243,7 +244,7 @@ abstract class Hentai3 :
 
     // Pages
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val doc = client.get(getChapterUrl(chapter)).asJsoup()
+        val doc = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
         return doc.select("img:not([class], [src*=thumb], [src*=cover])")
             .mapIndexed { index, image ->
                 val imageUrl = image.absUrl("src")
@@ -255,7 +256,7 @@ abstract class Hentai3 :
     private fun String.shortenTitle() = if (displayFullTitle) {
         this
     } else {
-        replace(SHORT_TITLE_REGEX, "").trim()
+        replace(SHORT_TITLE_REGEX, "").trim().ifBlank { this }
     }
 
     private val displayFullTitle
@@ -269,8 +270,7 @@ abstract class Hentai3 :
     }
 
     companion object {
-        private val SHORT_TITLE_REGEX = Regex("""(\[[^]]*]|[({][^)}]*[)}])""")
+        private val SHORT_TITLE_REGEX = Regex("""(\[(?:[^\[\]]|\[[^\[\]]*])*\]|[({][^)}]*[)}])""")
         private val REMOVE_THUMB_REGEX = Regex("t(?=\\.)")
-        private val dateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZZZZZ", Locale.ROOT)
     }
 }

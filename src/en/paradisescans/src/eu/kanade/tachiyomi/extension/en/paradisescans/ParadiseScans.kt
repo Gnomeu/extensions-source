@@ -8,10 +8,11 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.SMangaUpdate
 import keiyoushi.utils.getPreferences
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.string
@@ -52,6 +53,7 @@ abstract class ParadiseScans :
                 .addQueryParameter("per_page", "12")
                 .addQueryParameter("page", page.toString())
                 .build(),
+            Fetch.XHR,
         ),
     )
 
@@ -63,6 +65,7 @@ abstract class ParadiseScans :
                 .addQueryParameter("per_page", "12")
                 .addQueryParameter("page", page.toString())
                 .build(),
+            Fetch.XHR,
         ),
     )
 
@@ -77,6 +80,7 @@ abstract class ParadiseScans :
                     filters.applyToUrl(this)
                 }
                 .build(),
+            Fetch.XHR,
         ),
     )
 
@@ -104,15 +108,14 @@ abstract class ParadiseScans :
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate {
-        val updatedManga = if (fetchDetails) getMangaDetails(manga) else manga
-        val updatedChapters = if (fetchChapters) getChapterList(manga) else chapters
-        return SMangaUpdate(updatedManga, updatedChapters)
-    }
+    ): SMangaUpdate = SMangaUpdate(
+        manga = { if (fetchDetails) getMangaDetails(manga) else manga },
+        chapters = { if (fetchChapters) getChapterList(manga) else chapters },
+    )
 
     private suspend fun getMangaDetails(manga: SManga): SManga {
         val slug = manga.url.removePrefix("/series/").trimEnd('/')
-        val response = client.get("$baseUrl/api/series/$slug")
+        val response = client.get("$baseUrl/api/series/$slug", Fetch.XHR)
         val series = response.parseAs<SeriesDto>()
 
         return manga.apply {
@@ -134,7 +137,7 @@ abstract class ParadiseScans :
 
     private suspend fun getChapterList(manga: SManga): List<SChapter> {
         val slug = manga.url.removePrefix("/series/").trimEnd('/')
-        val response = client.get("$baseUrl/api/series/$slug/chapters")
+        val response = client.get("$baseUrl/api/series/$slug/chapters", Fetch.XHR)
         val chapters = response.parseAs<List<ChapterDto>>()
 
         return chapters
@@ -167,7 +170,7 @@ abstract class ParadiseScans :
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val chapterId = chapter.memo["id"]?.string ?: throw Exception("Refresh Chapter List")
-        val response = client.get("$baseUrl/api/chapters/$chapterId/pages")
+        val response = client.get("$baseUrl/api/chapters/$chapterId/pages", Fetch.XHR)
         val pages = response.parseAs<List<PageDto>>()
 
         return pages
